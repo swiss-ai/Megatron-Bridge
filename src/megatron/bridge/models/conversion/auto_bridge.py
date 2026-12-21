@@ -134,6 +134,17 @@ _MINIMUM_TRANSFORMERS_BY_ARCHITECTURE: dict[str, str] = {
 }
 
 
+def _conform_to_reference(model_bridge: Any, config_dict: dict[str, Any], reference: dict[str, Any]) -> dict[str, Any]:
+    """Conform a synthesized HF config to its reference and keep the bridge's extension keys."""
+    from megatron.bridge.models.conversion.utils import conform_config_to_reference
+
+    conformed = conform_config_to_reference(config_dict, reference)
+    for key in getattr(type(model_bridge), "HF_CONFIG_EXTENSION_KEYS", ()):
+        if key in config_dict:
+            conformed[key] = config_dict[key]
+    return conformed
+
+
 def _validate_hf_model_runtime_support(config: PretrainedConfig, *, trust_remote_code: bool) -> None:
     """Validate dependencies needed to load an actual Hugging Face model.
 
@@ -476,7 +487,6 @@ class AutoBridge(Generic[MegatronModelT]):
 
         from transformers import AutoConfig
 
-        from megatron.bridge.models.conversion.utils import conform_config_to_reference
         from megatron.bridge.training.model_load_save import load_model_config
 
         checkpoint_path = _resolve_checkpoint_path(megatron_path)
@@ -496,7 +506,7 @@ class AutoBridge(Generic[MegatronModelT]):
             bridge = bridge._legacy_bridge_for_checkpoint(legacy_args, mp_overrides=mp_overrides)
         else:
             megatron_hf_cfg_dict = bridge._model_bridge.megatron_to_hf_config(megatron_cfg)
-            megatron_hf_cfg_dict = conform_config_to_reference(megatron_hf_cfg_dict, hf_cfg.to_dict())
+            megatron_hf_cfg_dict = _conform_to_reference(bridge._model_bridge, megatron_hf_cfg_dict, hf_cfg.to_dict())
             megatron_hf_cfg_dict = _drop_readonly_config_properties(megatron_hf_cfg_dict, type(hf_cfg))
             synthesized_config = type(hf_cfg)(**megatron_hf_cfg_dict)
             synthesized_config.name_or_path = hf_model_id
@@ -510,7 +520,6 @@ class AutoBridge(Generic[MegatronModelT]):
         self, legacy_args: Any, *, mp_overrides: ModelParallelKwargs | None = None
     ) -> "AutoBridge":
         """Build a bridge config from native Megatron argparse metadata."""
-        from megatron.bridge.models.conversion.utils import conform_config_to_reference
         from megatron.bridge.training.mlm_compat.arguments import _transformer_config_from_args
 
         reference_config = (
@@ -520,8 +529,9 @@ class AutoBridge(Generic[MegatronModelT]):
         legacy_config = _transformer_config_from_args(
             legacy_args, config_class=provider_class, mp_overrides=mp_overrides
         )
-        config_dict = self._model_bridge.megatron_to_hf_config(legacy_config)
-        config_dict = conform_config_to_reference(config_dict, reference_config.to_dict())
+        model_bridge = self._model_bridge
+        config_dict = model_bridge.megatron_to_hf_config(legacy_config)
+        config_dict = _conform_to_reference(model_bridge, config_dict, reference_config.to_dict())
         config_dict = _drop_readonly_config_properties(config_dict, type(reference_config))
         synthesized_config = type(reference_config)(**config_dict)
         bridge = type(self).from_hf_config(synthesized_config)

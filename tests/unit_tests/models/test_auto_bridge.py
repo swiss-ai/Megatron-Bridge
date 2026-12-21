@@ -2420,6 +2420,33 @@ class TestAutoBridge:
             skip_temp_dist_context=False,
         )
 
+    def test_conform_to_reference_keeps_bridge_extension_keys(self):
+        """New metadata keys survive conforming to an older reference config."""
+        from megatron.bridge.models.conversion.auto_bridge import _conform_to_reference
+
+        class _Bridge:
+            HF_CONFIG_EXTENSION_KEYS = ("apertus2_architecture_version", "embedding_norm", "residual_gate")
+
+        result = _conform_to_reference(
+            _Bridge(),
+            {
+                "vocab_size": 64,
+                "apertus2_architecture_version": "0.4",
+                "embedding_norm": True,
+                "residual_gate": True,
+                "unknown": 1,
+            },
+            {"vocab_size": 32, "embedding_multiplier": 8.0},
+        )
+
+        assert result == {
+            "vocab_size": 64,
+            "embedding_multiplier": 8.0,
+            "apertus2_architecture_version": "0.4",
+            "embedding_norm": True,
+            "residual_gate": True,
+        }
+
     def test_load_megatron_model_native_retains_lazy_wrapper_source(self, tmp_path):
         """Replacing native config does not replace a loaded wrapper's lazy source."""
         checkpoint = self._native_checkpoint(tmp_path)

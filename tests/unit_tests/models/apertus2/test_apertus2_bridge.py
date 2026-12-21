@@ -227,6 +227,7 @@ class TestApertus2ConfigConversion:
             ("legacy", "legacy_average"),
             ("legacy_average", "legacy_average"),
             ("marin_histogram", "marin_histogram"),
+            ("marin_exact", "marin_exact"),
         ],
     )
     def test_hf_to_megatron_preserves_qb_method(self, hf_method, native_method):
@@ -243,6 +244,7 @@ class TestApertus2ConfigConversion:
             ("histogram", "sigmoid"),
             ("legacy_average", "legacy"),
             ("marin_histogram", "legacy"),
+            ("marin_exact", "legacy"),
         ],
     )
     def test_native_qb_method_exports_matching_score_space(self, native_method, hf_method):
@@ -451,3 +453,167 @@ class TestApertus2MappingRegistry:
         assert "decoder.layers.1.mlp.router.expert_bias" not in megatron_params
         mapping = registry.megatron_to_hf_lookup("decoder.layers.1.mlp.router.qb_beta")
         assert mapping.hf_param == "model.layers.1.mlp.gate.qb_beta"
+
+
+@pytest.mark.unit
+class TestApertus2ArchitectureVersions:
+    def test_export_assigns_versions_0_1_through_0_4(self):
+        v01 = Apertus2Bridge.megatron_to_hf_config(
+            _provider(kda_legacy_gate_out_proj_bias=True, linear_attn_a_log_per_channel=False)
+        )
+        assert v01["apertus2_architecture_version"] == "0.1"
+        assert v01["embedding_norm"] is False
+        assert v01["residual_gate"] is False
+        assert v01["residual_gate_temperature"] is None
+        assert v01["residual_gate_eps"] is None
+        assert v01["residual_multiplier"] == pytest.approx((2 * 4) ** -0.5)
+
+        v02 = Apertus2Bridge.megatron_to_hf_config(
+            _provider(
+                kda_legacy_gate_out_proj_bias=False,
+                linear_attn_a_log_per_channel=True,
+                moe_router_quantile_balancing_method="marin_exact",
+            )
+        )
+        assert v02["apertus2_architecture_version"] == "0.2"
+        assert v02["moe_router_quantile_balancing_method"] == "legacy"
+        assert v02["embedding_norm"] is False
+        assert v02["residual_gate"] is False
+
+        v03 = Apertus2Bridge.megatron_to_hf_config(
+            _provider(
+                kda_legacy_gate_out_proj_bias=False,
+                linear_attn_a_log_per_channel=True,
+                embedding_norm=True,
+            )
+        )
+        assert v03["apertus2_architecture_version"] == "0.3"
+        assert v03["embedding_norm"] is True
+        assert v03["residual_gate"] is False
+        assert v03["residual_multiplier"] == pytest.approx((2 * 4) ** -0.5)
+
+        v04 = Apertus2Bridge.megatron_to_hf_config(
+            _provider(
+                kda_legacy_gate_out_proj_bias=False,
+                linear_attn_a_log_per_channel=True,
+                embedding_norm=True,
+                residual_gate=True,
+                residual_gate_temperature=0.3,
+                residual_output_scaling=True,
+            )
+        )
+        assert v04["apertus2_architecture_version"] == "0.4"
+        assert v04["embedding_norm"] is True
+        assert v04["residual_gate"] is True
+        assert v04["residual_gate_temperature"] == pytest.approx(0.3)
+        assert v04["residual_gate_eps"] == pytest.approx(1e-3)
+        # residual_gate replaces residual_output_scaling in forward.
+        assert v04["residual_multiplier"] == 1.0
+
+    def test_v03_and_v04_round_trip_through_provider_and_builder(self):
+        bridge = Apertus2Bridge()
+        v03_cfg = _hf_config(
+            apertus2_architecture_version="0.3",
+            linear_attn_output_gate_bias=False,
+            linear_attn_a_log_per_channel=True,
+            embedding_norm=True,
+            residual_gate=False,
+        )
+        v03_kwargs = bridge.hf_config_to_provider_kwargs(v03_cfg)
+        assert v03_kwargs["embedding_norm"] is True
+        assert v03_kwargs["residual_gate"] is False
+        assert bridge.hf_config_to_model_config(v03_cfg).transformer.embedding_norm is True
+
+        v04_cfg = _hf_config(
+            apertus2_architecture_version="0.4",
+            linear_attn_output_gate_bias=False,
+            linear_attn_a_log_per_channel=True,
+            embedding_norm=True,
+            residual_gate=True,
+            residual_gate_temperature=0.3,
+            residual_gate_eps=1e-3,
+            residual_multiplier=1.0,
+        )
+        v04_kwargs = bridge.hf_config_to_provider_kwargs(v04_cfg)
+        assert v04_kwargs["embedding_norm"] is True
+        assert v04_kwargs["residual_gate"] is True
+        assert v04_kwargs["residual_gate_temperature"] == pytest.approx(0.3)
+        assert v04_kwargs["residual_output_scaling"] is False
+        v04_model_cfg = bridge.hf_config_to_model_config(v04_cfg)
+        assert v04_model_cfg.transformer.embedding_norm is True
+        assert v04_model_cfg.transformer.residual_gate is True
+        assert v04_model_cfg.transformer.residual_gate_temperature == pytest.approx(0.3)
+
+    def test_legacy_int_versions_remain_readable(self):
+        bridge = Apertus2Bridge()
+        legacy_v1 = bridge.hf_config_to_provider_kwargs(_hf_config(apertus2_architecture_version=1))
+        assert legacy_v1["embedding_norm"] is False
+        assert legacy_v1["residual_gate"] is False
+
+        legacy_v2 = bridge.hf_config_to_provider_kwargs(
+            _hf_config(
+                apertus2_architecture_version=2,
+                embedding_folding={"source_embedding_norm": True, "folded": "column_gains"},
+            )
+        )
+        assert legacy_v2["embedding_norm"] is False
+        assert legacy_v2["residual_gate"] is False
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"apertus2_architecture_version": "0.5"}, "must be one of"),
+            ({"apertus2_architecture_version": True}, "must be one of"),
+            ({"apertus2_architecture_version": "0.1", "embedding_norm": True}, "does not support"),
+            (
+                {"apertus2_architecture_version": "0.1", "linear_attn_a_log_per_channel": True},
+                "linear_attn_a_log_per_channel",
+            ),
+            ({"apertus2_architecture_version": "0.2", "embedding_norm": True}, "does not support"),
+            ({"apertus2_architecture_version": "0.3", "embedding_norm": False}, "requires embedding_norm=True"),
+            (
+                {"apertus2_architecture_version": "0.3", "embedding_norm": True, "residual_gate": True},
+                "residual_gate=False",
+            ),
+            ({"apertus2_architecture_version": "0.4", "residual_gate": False}, "requires residual_gate=True"),
+            ({"residual_gate": True, "sandwich_norm": False}, "requires sandwich_norm=True"),
+            ({"residual_gate": True, "residual_gate_temperature": 0.0}, "positive number"),
+            ({"residual_gate": True, "residual_gate_eps": 1e-5}, "fixed eps=0.001"),
+            ({"residual_gate": False, "residual_gate_temperature": 0.3}, "only valid when residual_gate=True"),
+            ({"residual_gate": False, "residual_gate_eps": 1e-3}, "only valid when residual_gate=True"),
+            (
+                {"apertus2_architecture_version": "0.3", "embedding_norm": True, "embedding_folding": {"a": 1}},
+                "embedding_folding is not used",
+            ),
+            ({"apertus2_architecture_version": 2}, "source_embedding_norm=true"),
+        ],
+    )
+    def test_rejects_inconsistent_architecture_versions_and_flags(self, overrides, message):
+        with pytest.raises(ValueError, match=message):
+            Apertus2Bridge().hf_config_to_provider_kwargs(_hf_config(**overrides))
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"share_embeddings_and_output_weights": True}, "untied"),
+            ({"layernorm_zero_centered_gamma": True}, "zero_centered_gamma"),
+            ({"use_mup": True, "mup_embedding_mult": 2.0}, "MuP embedding multiplier"),
+            ({"embedding_norm": True, "normalization": "LayerNorm"}, "requires RMSNorm"),
+            ({"embedding_norm": True, "mtp_num_layers": 1}, "multi-token prediction"),
+            ({"residual_gate": True, "sandwich_norm": False}, "requires sandwich_norm=True"),
+            ({"residual_gate": True, "residual_gate_temperature": 0.0}, "positive number"),
+            ({"residual_gate": True, "mtp_num_layers": 1}, "multi-token prediction"),
+        ],
+    )
+    def test_export_rejects_unsupported_version_features(self, overrides, message):
+        with pytest.raises(ValueError, match=message):
+            Apertus2Bridge.megatron_to_hf_config(_provider(**overrides))
+
+    def test_mcore_support_guard_fails_fast_when_fields_absent(self, monkeypatch):
+        from megatron.bridge.models.apertus2 import apertus2_provider
+
+        monkeypatch.setattr(apertus2_provider, "fields", lambda _cls: [])
+        with pytest.raises(ValueError, match="TransformerConfig.embedding_norm"):
+            apertus2_provider._validate_mcore_arch_support(SimpleNamespace(embedding_norm=True, residual_gate=False))
+        with pytest.raises(ValueError, match="TransformerConfig.residual_gate"):
+            apertus2_provider._validate_mcore_arch_support(SimpleNamespace(embedding_norm=False, residual_gate=True))

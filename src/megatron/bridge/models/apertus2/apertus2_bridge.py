@@ -15,6 +15,7 @@
 
 """Hugging Face adapter for the native Apertus2 model family."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -33,6 +34,10 @@ from megatron.bridge.models.conversion.transformers_compat import rope_theta_fro
 
 
 _FP32_EXPORT_SUFFIXES = (".A_log", ".dt_bias", ".gate.qb_beta")
+APERTUS2_ARCHITECTURE_VERSION_KEY = "apertus2_architecture_version"
+APERTUS2_ARCHITECTURE_VERSIONS = ("0.1", "0.2", "0.3", "0.4")
+DEFAULT_RESIDUAL_GATE_TEMPERATURE = 0.3
+DEFAULT_RESIDUAL_GATE_EPS = 1e-3
 
 
 def _schedule_from_hf(hf_config: Any) -> tuple[str, ...]:
@@ -130,6 +135,128 @@ def _multiplier_flag(value: Any, expected: float, field_name: str) -> bool:
     return True
 
 
+def _architecture_version_for_export(
+    *,
+    has_kda: bool,
+    gate_bias: bool,
+    a_log_per_channel: bool,
+    embedding_norm: bool,
+    residual_gate: bool,
+) -> str:
+    """Classify an Apertus2 checkpoint into its canonical HF architecture version."""
+    if residual_gate:
+        return "0.4"
+    if embedding_norm:
+        return "0.3"
+    if has_kda and (gate_bias or not a_log_per_channel):
+        return "0.1"
+    return "0.2"
+
+
+def _validate_architecture_contract(
+    hf_config: Any,
+    *,
+    has_kda: bool,
+    a_log_per_channel: bool,
+    sandwich_norm: bool,
+) -> tuple[bool, bool, float]:
+    """Validate Apertus2 version and explicit embedding_norm / residual_gate controls."""
+    embedding_norm = getattr(hf_config, "embedding_norm", False)
+    if embedding_norm is None:
+        embedding_norm = False
+    if not isinstance(embedding_norm, bool):
+        raise ValueError(f"embedding_norm must be a boolean, got {embedding_norm!r}")
+
+    residual_gate = getattr(hf_config, "residual_gate", False)
+    if residual_gate is None:
+        residual_gate = False
+    if not isinstance(residual_gate, bool):
+        raise ValueError(f"residual_gate must be a boolean, got {residual_gate!r}")
+
+    temperature = getattr(hf_config, "residual_gate_temperature", None)
+    eps = getattr(hf_config, "residual_gate_eps", None)
+    if residual_gate:
+        if not sandwich_norm:
+            raise ValueError("Apertus2 residual_gate=True requires sandwich_norm=True")
+        if temperature is None:
+            temperature = DEFAULT_RESIDUAL_GATE_TEMPERATURE
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or float(temperature) <= 0:
+            raise ValueError(f"residual_gate_temperature must be a positive number, got {temperature!r}")
+        temperature_f = float(temperature)
+        if eps is None:
+            eps = DEFAULT_RESIDUAL_GATE_EPS
+        if (
+            isinstance(eps, bool)
+            or not isinstance(eps, (int, float))
+            or abs(float(eps) - DEFAULT_RESIDUAL_GATE_EPS) > 1e-12
+        ):
+            raise ValueError(
+                f"Megatron-Core ResidualGate uses fixed eps={DEFAULT_RESIDUAL_GATE_EPS}; got residual_gate_eps={eps!r}"
+            )
+    else:
+        if temperature is not None:
+            raise ValueError(f"residual_gate_temperature is only valid when residual_gate=True; got {temperature!r}")
+        if eps is not None:
+            raise ValueError(f"residual_gate_eps is only valid when residual_gate=True; got {eps!r}")
+        temperature_f = DEFAULT_RESIDUAL_GATE_TEMPERATURE
+
+    version = getattr(hf_config, APERTUS2_ARCHITECTURE_VERSION_KEY, None)
+    folding = getattr(hf_config, "embedding_folding", None)
+    if isinstance(version, bool):
+        raise ValueError(
+            f"{APERTUS2_ARCHITECTURE_VERSION_KEY} must be one of {APERTUS2_ARCHITECTURE_VERSIONS}, got {version!r}"
+        )
+    if version is None:
+        if folding is not None:
+            raise ValueError("embedding_folding is only valid with legacy apertus2_architecture_version=2")
+        return embedding_norm, residual_gate, temperature_f
+    if version == 1:
+        if embedding_norm or residual_gate or folding is not None:
+            raise ValueError(
+                "Legacy apertus2_architecture_version=1 does not support embedding_norm, "
+                "residual_gate, or embedding_folding"
+            )
+        return embedding_norm, residual_gate, temperature_f
+    if version == 2:
+        folded = isinstance(folding, Mapping) and folding.get("source_embedding_norm") is True
+        if not folded or embedding_norm or residual_gate:
+            raise ValueError(
+                "Legacy apertus2_architecture_version=2 requires embedding_folding.source_embedding_norm=true "
+                "and cannot set runtime embedding_norm or residual_gate"
+            )
+        return embedding_norm, residual_gate, temperature_f
+    if folding is not None:
+        raise ValueError(
+            f"embedding_folding is not used with {APERTUS2_ARCHITECTURE_VERSION_KEY}={version!r}; "
+            "versions 0.3 and 0.4 store explicit model.embed_norm.weight"
+        )
+    if version not in APERTUS2_ARCHITECTURE_VERSIONS:
+        raise ValueError(
+            f"{APERTUS2_ARCHITECTURE_VERSION_KEY} must be one of {APERTUS2_ARCHITECTURE_VERSIONS}, got {version!r}"
+        )
+    if version == "0.1":
+        if embedding_norm or residual_gate:
+            raise ValueError("apertus2_architecture_version='0.1' does not support embedding_norm or residual_gate")
+        if has_kda and a_log_per_channel:
+            raise ValueError(
+                "apertus2_architecture_version='0.1' (Chonk) cannot set linear_attn_a_log_per_channel=True; "
+                "use version '0.2' or later"
+            )
+    elif version == "0.2":
+        if embedding_norm or residual_gate:
+            raise ValueError("apertus2_architecture_version='0.2' does not support embedding_norm or residual_gate")
+    elif version == "0.3":
+        if not embedding_norm or residual_gate:
+            raise ValueError(
+                "apertus2_architecture_version='0.3' requires embedding_norm=True and residual_gate=False"
+            )
+    elif version == "0.4":
+        if not residual_gate:
+            raise ValueError("apertus2_architecture_version='0.4' requires residual_gate=True")
+
+    return embedding_norm, residual_gate, temperature_f
+
+
 @MegatronModelBridge.register_bridge(  # ty: ignore[invalid-argument-type]
     source="Apertus2ForCausalLM",
     target=GPTModel,
@@ -147,6 +274,14 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
     """Bridge Apertus2 configs while retaining MCore's virtual KDA checkpoint keys."""
 
     MODEL_CONFIG_CLASS = Apertus2ModelConfig
+    HF_CONFIG_EXTENSION_KEYS = (
+        APERTUS2_ARCHITECTURE_VERSION_KEY,
+        "linear_attn_a_log_per_channel",
+        "embedding_norm",
+        "residual_gate",
+        "residual_gate_temperature",
+        "residual_gate_eps",
+    )
 
     def _apertus2_kwargs(self, hf_config: Any) -> dict[str, Any]:
         """Translate all config controls that affect model math or state layout."""
@@ -186,6 +321,14 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
             gate_bias = False
             a_log_per_channel = False
 
+        sandwich_norm = bool(getattr(hf_config, "sandwich_norm", False))
+        embedding_norm, residual_gate, residual_gate_temperature = _validate_architecture_contract(
+            hf_config,
+            has_kda=has_kda,
+            a_log_per_channel=a_log_per_channel,
+            sandwich_norm=sandwich_norm,
+        )
+
         tie_embeddings = bool(getattr(hf_config, "tie_word_embeddings", False))
         if tie_embeddings:
             raise ValueError("Apertus2 requires untied embeddings and output weights")
@@ -199,7 +342,13 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
             raise ValueError("Apertus2 QB-only conversion requires moe_router_enable_expert_bias=False")
         qb_method = getattr(hf_config, "moe_router_quantile_balancing_method", "sigmoid")
         qb_method = {"sigmoid": "histogram", "legacy": "legacy_average"}.get(qb_method, qb_method)
-        if use_qb and qb_method not in ("average", "legacy_average", "histogram", "marin_histogram"):
+        if use_qb and qb_method not in (
+            "average",
+            "legacy_average",
+            "histogram",
+            "marin_histogram",
+            "marin_exact",
+        ):
             raise ValueError(f"Unsupported quantile balancing method: {qb_method!r}")
         # The canonical Apertus2 checkpoints use quantile balancing alone. MCore also
         # accepts a list with an independent sequence auxiliary-loss term; preserve that
@@ -246,6 +395,12 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
         num_layers = int(hf_config.num_hidden_layers)
         embedding_multiplier = getattr(hf_config, "embedding_multiplier", 1.0)
         residual_multiplier = getattr(hf_config, "residual_multiplier", 1.0)
+
+        residual_output_scaling = _multiplier_flag(
+            residual_multiplier, (2 * num_layers) ** -0.5, "residual_multiplier"
+        )
+        if residual_gate:
+            residual_output_scaling = False
 
         params_dtype = self.dtype_from_hf(hf_config, default=torch.bfloat16)
         kwargs: dict[str, Any] = {
@@ -295,13 +450,14 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
             "add_bias_linear": False,
             "add_qkv_bias": False,
             "attention_output_gate": bool(getattr(hf_config, "attention_output_gate", False)),
-            "sandwich_norm": bool(getattr(hf_config, "sandwich_norm", False)),
+            "sandwich_norm": sandwich_norm,
+            "embedding_norm": embedding_norm,
+            "residual_gate": residual_gate,
+            "residual_gate_temperature": residual_gate_temperature,
             "scale_embeddings_by_sqrt_hidden": _multiplier_flag(
                 embedding_multiplier, hidden_size**0.5, "embedding_multiplier"
             ),
-            "residual_output_scaling": _multiplier_flag(
-                residual_multiplier, (2 * num_layers) ** -0.5, "residual_multiplier"
-            ),
+            "residual_output_scaling": residual_output_scaling,
             "no_rope_freq": _no_rope_freq_from_hf(hf_config),
             "attention_dropout": float(getattr(hf_config, "attention_dropout", 0.0)),
             "hidden_dropout": 0.0,
@@ -357,6 +513,37 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
             hf_config.pop(key, None)
 
         num_layers = int(provider.num_layers)
+        if bool(getattr(provider, "share_embeddings_and_output_weights", False)):
+            raise ValueError("Apertus2 export requires untied embeddings and output weights")
+        if bool(getattr(provider, "layernorm_zero_centered_gamma", False)):
+            raise ValueError("Apertus2 HF RMSNorm uses plain gains; layernorm_zero_centered_gamma=True is unsupported")
+        if bool(getattr(provider, "use_mup", False)) and float(getattr(provider, "mup_embedding_mult", 1.0)) != 1.0:
+            raise ValueError("Apertus2 export does not support a MuP embedding multiplier (mup_embedding_mult != 1)")
+        sandwich_norm = bool(getattr(provider, "sandwich_norm", False))
+        embedding_norm = bool(getattr(provider, "embedding_norm", False))
+        residual_gate = bool(getattr(provider, "residual_gate", False))
+        if embedding_norm:
+            if getattr(provider, "normalization", "RMSNorm") != "RMSNorm":
+                raise ValueError("Apertus2 embedding_norm export requires RMSNorm")
+            if getattr(provider, "mtp_num_layers", None):
+                raise ValueError("Apertus2 embedding_norm export is unsupported with multi-token prediction")
+        residual_gate_temperature = getattr(provider, "residual_gate_temperature", DEFAULT_RESIDUAL_GATE_TEMPERATURE)
+        if residual_gate:
+            if not sandwich_norm:
+                raise ValueError("Apertus2 residual_gate export requires sandwich_norm=True")
+            if getattr(provider, "normalization", "RMSNorm") != "RMSNorm":
+                raise ValueError("Apertus2 residual_gate export requires RMSNorm")
+            if getattr(provider, "mtp_num_layers", None):
+                raise ValueError("Apertus2 residual_gate export is unsupported with multi-token prediction")
+            if isinstance(residual_gate_temperature, bool) or float(residual_gate_temperature) <= 0:
+                raise ValueError(
+                    f"residual_gate_temperature must be a positive number, got {residual_gate_temperature!r}"
+                )
+            residual_gate_temperature_out: float | None = float(residual_gate_temperature)
+            residual_gate_eps_out: float | None = DEFAULT_RESIDUAL_GATE_EPS
+        else:
+            residual_gate_temperature_out = None
+            residual_gate_eps_out = None
         layer_types = getattr(provider, "layer_types", None)
         if layer_types is None:
             linear_attention_freq = getattr(provider, "linear_attention_freq", None)
@@ -427,6 +614,7 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
             "histogram": "sigmoid",
             "legacy_average": "legacy",
             "marin_histogram": "legacy",
+            "marin_exact": "legacy",
         }.get(qb_method, qb_method)
         if use_qb and qb_method not in ("sigmoid", "legacy"):
             raise ValueError(f"Unsupported quantile balancing method: {qb_method!r}")
@@ -453,6 +641,16 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
                 original_max_position_embeddings=8192,
             )
 
+        gate_bias = bool(getattr(provider, "kda_legacy_gate_out_proj_bias", False))
+        a_log_per_channel = bool(getattr(provider, "linear_attn_a_log_per_channel", False))
+        architecture_version = _architecture_version_for_export(
+            has_kda=has_kda,
+            gate_bias=gate_bias,
+            a_log_per_channel=a_log_per_channel,
+            embedding_norm=embedding_norm,
+            residual_gate=residual_gate,
+        )
+
         hf_config.update(
             {
                 "architectures": ["Apertus2KDAForCausalLM" if has_kda else "Apertus2ForCausalLM"],
@@ -462,6 +660,7 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
                     "AutoModelForCausalLM": "modeling_apertus2.Apertus2ForCausalLM",
                 },
                 "model_type": "apertus2",
+                APERTUS2_ARCHITECTURE_VERSION_KEY: architecture_version,
                 "rope_parameters": rope_parameters,
                 "layer_types": layer_types,
                 "no_rope_layers": [1 - int(value) for value in skips_rope],
@@ -475,7 +674,7 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
                 "n_group": groups,
                 "topk_group": group_topk,
                 "norm_topk_prob": topk > 1,
-                "sandwich_norm": bool(getattr(provider, "sandwich_norm", False)),
+                "sandwich_norm": sandwich_norm,
                 "moe_latent_size": getattr(provider, "moe_latent_size", None),
                 "use_quantile_balancing": use_qb,
                 "moe_router_quantile_balancing_method": qb_method,
@@ -485,8 +684,16 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
                     if bool(getattr(provider, "scale_embeddings_by_sqrt_hidden", False))
                     else 1.0
                 ),
+                "embedding_norm": embedding_norm,
+                "residual_gate": residual_gate,
+                "residual_gate_temperature": residual_gate_temperature_out,
+                "residual_gate_eps": residual_gate_eps_out,
                 "residual_multiplier": (
-                    (2 * num_layers) ** -0.5 if bool(getattr(provider, "residual_output_scaling", False)) else 1.0
+                    1.0
+                    if residual_gate
+                    else (
+                        (2 * num_layers) ** -0.5 if bool(getattr(provider, "residual_output_scaling", False)) else 1.0
+                    )
                 ),
             }
         )
@@ -503,8 +710,8 @@ class Apertus2Bridge(MegatronModelBridge[Any, Apertus2ModelProvider, GPTModel]):
                         if bool(getattr(provider, "linear_attention_safe_output_gate", False))
                         else None
                     ),
-                    "linear_attn_output_gate_bias": bool(getattr(provider, "kda_legacy_gate_out_proj_bias", False)),
-                    "linear_attn_a_log_per_channel": bool(getattr(provider, "linear_attn_a_log_per_channel", False)),
+                    "linear_attn_output_gate_bias": gate_bias,
+                    "linear_attn_a_log_per_channel": a_log_per_channel,
                 }
             )
         return hf_config

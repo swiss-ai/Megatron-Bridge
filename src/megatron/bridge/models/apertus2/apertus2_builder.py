@@ -31,6 +31,7 @@ from megatron.training.models.gpt import GPTModelBuilder
 from megatron.bridge.models.apertus2.apertus2_provider import (
     _preserve_kda_decay_parameters,
     _validate_kda_a_log_layout,
+    _validate_mcore_arch_support,
 )
 from megatron.bridge.models.apertus2.apertus2_spec import build_apertus2_spec
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
@@ -54,6 +55,9 @@ class Apertus2TransformerConfig(TransformerConfig):
 
     layer_types: tuple[str, ...] | None = None
     linear_attn_a_log_per_channel: bool = False
+    embedding_norm: bool = False
+    residual_gate: bool = False
+    residual_gate_temperature: float = 0.3
 
 
 @dataclass(kw_only=True)
@@ -81,6 +85,7 @@ class Apertus2ModelBuilder(GPTModelBuilder):
         # GPTModelBuilder reads this selector from the outer GPT model config, not
         # from the nested TransformerConfig. Keep the caller's config untouched.
         model_config.transformer_layer_spec = build_apertus2_spec
+        _validate_mcore_arch_support(model_config.transformer)
 
         # TODO: Remove this env shim once Megatron-LM-MoE exposes a saved KDA layout CLI argument.
         previous = os.environ.get("KDA_ALOG_PER_CHANNEL")
