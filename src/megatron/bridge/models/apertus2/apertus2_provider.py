@@ -16,12 +16,13 @@
 """Native Apertus2 provider defaults."""
 
 import os
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, fields
+from typing import Any, Callable
 
 import torch
 from megatron.core.activations import sssglu_act
 from megatron.core.ssm.kimi_delta_attention import KimiDeltaAttention
+from megatron.core.transformer.transformer_config import TransformerConfig as CoreTransformerConfig
 
 from megatron.bridge.models.apertus2.apertus2_spec import build_apertus2_spec
 from megatron.bridge.models.gpt_provider import GPTModelProvider
@@ -34,6 +35,21 @@ def _validate_kda_a_log_layout(model: torch.nn.Module, per_channel: bool) -> Non
             expected = (module.num_v_heads_local_tp * (module.key_head_dim if per_channel else 1),)
             if tuple(module.A_log.shape) != expected:
                 raise ValueError(f"KDA A_log has shape {tuple(module.A_log.shape)}, expected {expected}")
+
+
+def _validate_mcore_arch_support(config: Any) -> None:
+    """Fail fast if Megatron-Core lacks runtime modules required by this Apertus2 checkpoint."""
+    core_fields = {field.name for field in fields(CoreTransformerConfig)}
+    if bool(getattr(config, "embedding_norm", False)) and "embedding_norm" not in core_fields:
+        raise ValueError(
+            "Apertus2 embedding_norm is enabled, but this Megatron-Core does not support "
+            "TransformerConfig.embedding_norm; its embedding norm weights would be lost."
+        )
+    if bool(getattr(config, "residual_gate", False)) and "residual_gate" not in core_fields:
+        raise ValueError(
+            "Apertus2 residual_gate is enabled, but this Megatron-Core does not support "
+            "TransformerConfig.residual_gate; its pre-affine and residual gate weights would be lost."
+        )
 
 
 def _preserve_kda_decay_parameters(model: list[torch.nn.Module]) -> list[torch.nn.Module]:
@@ -98,9 +114,13 @@ class Apertus2ModelProvider(GPTModelProvider):
     linear_attention_output_gate_form: str = "per_channel"
     kda_legacy_gate_out_proj_bias: bool = False
     linear_attn_a_log_per_channel: bool = False
+    embedding_norm: bool = False
+    residual_gate: bool = False
+    residual_gate_temperature: float = 0.3
 
     def provide(self, pre_process=None, post_process=None, vp_stage=None):
         """Construct KDA layers with the checkpoint's A_log layout."""
+        _validate_mcore_arch_support(self)
         # TODO: Remove this env shim once Megatron-LM-MoE exposes a saved KDA layout CLI argument.
         previous = os.environ.get("KDA_ALOG_PER_CHANNEL")
         os.environ["KDA_ALOG_PER_CHANNEL"] = "1" if self.linear_attn_a_log_per_channel else "0"

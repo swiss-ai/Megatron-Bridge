@@ -239,6 +239,11 @@ def _model_mappings(config) -> MegatronMappingRegistry:
         AutoMapping("output_layer.weight", "lm_head.weight"),
         ReplicatedMapping("decoder.final_layernorm.weight", "model.norm.weight"),
     ]
+    if getattr(config, "embedding_norm", False):
+        mappings.append(ReplicatedMapping("embedding.embedding_norm.weight", "model.embed_norm.weight"))
+    has_residual_gate = bool(getattr(config, "residual_gate", False))
+    if has_residual_gate:
+        mappings.append(ReplicatedMapping("decoder.final_pre_affine.weight", "model.norm_pre_affine.weight"))
     for index, layer_type in enumerate(layer_types):
         layer = f"decoder.layers.{index}"
         hf_layer = f"model.layers.{index}"
@@ -340,6 +345,28 @@ def _model_mappings(config) -> MegatronMappingRegistry:
                     ReplicatedMapping(
                         f"{layer}.post_mlp_layernorm.weight",
                         f"{hf_layer}.post_feedforward_layernorm.weight",
+                    ),
+                ]
+            )
+
+        if has_residual_gate:
+            mappings.extend(
+                [
+                    ReplicatedMapping(
+                        f"{layer}.attn_pre_affine.weight",
+                        f"{hf_layer}.attention_pre_affine.weight",
+                    ),
+                    ReplicatedMapping(
+                        f"{layer}.mlp_pre_affine.weight",
+                        f"{hf_layer}.feedforward_pre_affine.weight",
+                    ),
+                    ReplicatedMapping(
+                        f"{layer}.post_attn_residual_gate.gate",
+                        f"{hf_layer}.post_attention_residual_gate.gate",
+                    ),
+                    ReplicatedMapping(
+                        f"{layer}.post_mlp_residual_gate.gate",
+                        f"{hf_layer}.post_feedforward_residual_gate.gate",
                     ),
                 ]
             )

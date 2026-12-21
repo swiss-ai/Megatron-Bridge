@@ -489,6 +489,10 @@ class MegatronModelBridge(
     # for example ``["*reasoning_parser.py"]``.
     ADDITIONAL_FILE_PATTERNS = None
 
+    # HF config keys that Megatron-to-HF config synthesis adds even when the reference HF config
+    # does not have them yet. Without this, reference conforming drops new metadata keys.
+    HF_CONFIG_EXTENSION_KEYS: ClassVar[tuple[str, ...]] = ()
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Apply model-specific fixes after Hugging Face artifacts are saved.
 

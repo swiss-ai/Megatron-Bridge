@@ -188,3 +188,40 @@ def test_mapping_registry_uses_qkv_without_attention_output_gate():
     mapping = registry.megatron_to_hf_lookup("decoder.layers.1.self_attention.linear_qkv.weight")
     assert isinstance(mapping, QKVMapping)
     assert not isinstance(mapping, QKVGMapping)
+
+
+def test_mapping_registry_includes_embedding_norm_and_residual_gate_when_enabled():
+    base_registry = build_apertus2_mapping_registry(_schedule_config(embedding_norm=False, residual_gate=False))
+    assert base_registry.megatron_to_hf_lookup("embedding.embedding_norm.weight") is None
+    assert base_registry.megatron_to_hf_lookup("decoder.final_pre_affine.weight") is None
+    assert base_registry.megatron_to_hf_lookup("decoder.layers.0.attn_pre_affine.weight") is None
+
+    v03_registry = build_apertus2_mapping_registry(_schedule_config(embedding_norm=True, residual_gate=False))
+    assert v03_registry.megatron_to_hf_lookup("embedding.embedding_norm.weight").hf_param == "model.embed_norm.weight"
+    assert v03_registry.megatron_to_hf_lookup("decoder.final_pre_affine.weight") is None
+
+    v04_registry = build_apertus2_mapping_registry(
+        _schedule_config(sandwich_norm=True, embedding_norm=True, residual_gate=True)
+    )
+    assert v04_registry.megatron_to_hf_lookup("embedding.embedding_norm.weight").hf_param == "model.embed_norm.weight"
+    assert (
+        v04_registry.megatron_to_hf_lookup("decoder.final_pre_affine.weight").hf_param
+        == "model.norm_pre_affine.weight"
+    )
+    for idx in range(4):
+        assert (
+            v04_registry.megatron_to_hf_lookup(f"decoder.layers.{idx}.attn_pre_affine.weight").hf_param
+            == f"model.layers.{idx}.attention_pre_affine.weight"
+        )
+        assert (
+            v04_registry.megatron_to_hf_lookup(f"decoder.layers.{idx}.mlp_pre_affine.weight").hf_param
+            == f"model.layers.{idx}.feedforward_pre_affine.weight"
+        )
+        assert (
+            v04_registry.megatron_to_hf_lookup(f"decoder.layers.{idx}.post_attn_residual_gate.gate").hf_param
+            == f"model.layers.{idx}.post_attention_residual_gate.gate"
+        )
+        assert (
+            v04_registry.megatron_to_hf_lookup(f"decoder.layers.{idx}.post_mlp_residual_gate.gate").hf_param
+            == f"model.layers.{idx}.post_feedforward_residual_gate.gate"
+        )
